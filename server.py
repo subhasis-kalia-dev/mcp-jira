@@ -1,5 +1,9 @@
+import hmac
 import os
+import re
+
 import requests
+import uvicorn
 from dotenv import load_dotenv
 from mcp.server import MCPServer
 
@@ -16,6 +20,38 @@ JIRA_BASE_URL = os.getenv("JIRA_BASE_URL")
 JIRA_EMAIL = os.getenv("JIRA_EMAIL")
 JIRA_API_TOKEN = os.getenv("JIRA_API_TOKEN")
 
+# Clients must send this value as "Authorization: Bearer <token>"
+MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "")
+MIN_TOKEN_LENGTH = 32
+
+ISSUE_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]*-[0-9]+")
+
+
+class BearerAuth:
+    """Reject any HTTP request that does not carry the shared access token."""
+
+    def __init__(self, app, token: str):
+        if len(token) < MIN_TOKEN_LENGTH:
+            raise ValueError(f"MCP_AUTH_TOKEN must be at least {MIN_TOKEN_LENGTH} characters")
+        self.app = app
+        self.expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            supplied = dict(scope["headers"]).get(b"authorization", b"")
+            if not hmac.compare_digest(supplied, self.expected):
+                await send({
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b"Bearer"),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": b'{"error":"unauthorized"}'})
+                return
+        await self.app(scope, receive, send)
+
 
 @mcp.tool()
 def get_status() -> str:
@@ -27,21 +63,26 @@ def get_status() -> str:
 def get_jira_issue(issue_key: str) -> str:
     """Get detailed information about a Jira issue."""
 
+    # Only a real issue key may go into the URL, so it cannot reach other Jira endpoints
+    if not ISSUE_KEY.fullmatch(issue_key):
+        return "Invalid issue key. Expected a format like PROJ-123."
+
     url = f"{JIRA_BASE_URL}/rest/api/3/issue/{issue_key}"
 
-    response = requests.get(
-        url,
-        auth=(JIRA_EMAIL, JIRA_API_TOKEN),
-        headers={
-            "Accept": "application/json"
-        },
-    )
+    try:
+        response = requests.get(
+            url,
+            auth=(JIRA_EMAIL, JIRA_API_TOKEN),
+            headers={
+                "Accept": "application/json"
+            },
+            timeout=15,
+        )
+    except requests.exceptions.RequestException:
+        return "Jira request failed: could not reach Jira."
 
     if response.status_code != 200:
-        return (
-            f"Jira request failed: {response.status_code}\n"
-            f"{response.text}"
-        )
+        return f"Jira request failed: {response.status_code}"
 
     issue = response.json()
     fields = issue["fields"]
@@ -135,13 +176,14 @@ def get_jira_issue(issue_key: str) -> str:
         f"Description: {description}\n"
         f"Status: {status_name}\n"
         f"Reporter: {reporter_name}\n"
-        f"Labels: {labels_text}"
+        f"Labels: {labels_text}\n"
         f"Priority: {priority_name}\n"
         f"Assignee: {assignee_name}\n"
     )
 
 
-if __name__ == "__main__":
+def build_app():
+    """Build the MCP web app with host checks and token authentication."""
     security = TransportSecuritySettings(
         allowed_hosts=[
             "127.0.0.1:8000",
@@ -150,8 +192,12 @@ if __name__ == "__main__":
             *[h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()],
         ]
     )
+    return BearerAuth(mcp.streamable_http_app(transport_security=security), MCP_AUTH_TOKEN)
 
-    mcp.run(
-        transport="streamable-http",
-        transport_security=security,
-    )
+
+if __name__ == "__main__":
+    try:
+        app = build_app()
+    except ValueError as error:
+        raise SystemExit(f"{error}. See README.md.")
+    uvicorn.run(app, host="127.0.0.1", port=8000)
