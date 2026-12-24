@@ -146,7 +146,8 @@ if __name__ == "__main__":
         allowed_hosts=[
             "127.0.0.1:8000",
             "localhost:8000",
-            "flooring-snap-decided-comfortable.trycloudflare.com",
+            # Extra public hosts (e.g. a tunnel), comma-separated
+            *[h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()],
         ]
     )
 
